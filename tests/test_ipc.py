@@ -6,6 +6,8 @@ import asyncio
 import contextlib
 import json
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -13,6 +15,72 @@ from tbmcp import ipc
 from tbmcp.errors import TransportError
 
 pytestmark = pytest.mark.anyio
+
+
+def test_replace_restricted_repairs_a_read_write_only_target(tmp_path, monkeypatch) -> None:
+    target = tmp_path / "target.json"
+    tmp = tmp_path / "target.tmp"
+    target.write_text("old", encoding="utf-8")
+    tmp.write_text("new", encoding="utf-8")
+    calls: list[tuple[object, object]] = []
+    grants: list[object] = []
+    restrictions: list[object] = []
+    original_replace = os.replace
+
+    def replace(source, destination) -> None:
+        calls.append((source, destination))
+        if len(calls) == 1:
+            raise PermissionError("target does not allow replacement")
+        original_replace(source, destination)
+
+    monkeypatch.setattr(ipc.os, "replace", replace)
+    monkeypatch.setattr(ipc.sys, "platform", "win32")
+    monkeypatch.setattr(ipc, "_grant_full_control", grants.append, raising=False)
+    monkeypatch.setattr(ipc, "_restrict_permissions", restrictions.append)
+
+    ipc.replace_restricted(tmp, target)
+
+    assert len(calls) == 2
+    assert grants == [target]
+    assert target.read_text(encoding="utf-8") == "new"
+    assert restrictions == [target]
+
+
+def test_replace_restricted_reraises_when_the_target_is_missing(tmp_path, monkeypatch) -> None:
+    target = tmp_path / "missing.json"
+    tmp = tmp_path / "missing.tmp"
+    tmp.write_text("new", encoding="utf-8")
+    grants: list[object] = []
+
+    def fail_replace(_source, _destination) -> None:
+        raise PermissionError("replacement denied")
+
+    monkeypatch.setattr(ipc.os, "replace", fail_replace)
+    monkeypatch.setattr(ipc.sys, "platform", "win32")
+    monkeypatch.setattr(ipc, "_grant_full_control", grants.append, raising=False)
+
+    with pytest.raises(PermissionError, match="replacement denied"):
+        ipc.replace_restricted(tmp, target)
+
+    assert grants == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL behavior only")
+def test_replace_restricted_fixes_a_real_read_write_acl(tmp_path) -> None:
+    target = tmp_path / "restricted.json"
+    tmp = tmp_path / "restricted.tmp"
+    target.write_text("old", encoding="utf-8")
+    subprocess.run(["icacls", str(target), "/inheritance:r"], check=True, capture_output=True)
+    subprocess.run(
+        ["icacls", str(target), "/grant:r", f"{os.environ['USERNAME']}:(R,W)"],
+        check=True,
+        capture_output=True,
+    )
+    tmp.write_text("new", encoding="utf-8")
+
+    ipc.replace_restricted(tmp, target)
+
+    assert target.read_text(encoding="utf-8") == "new"
 
 
 def test_daemon_info_round_trip(tmp_path, monkeypatch) -> None:

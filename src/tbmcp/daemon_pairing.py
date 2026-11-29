@@ -40,8 +40,7 @@ def write_bridge_file(daemon: Daemon, port: int) -> None:
     path = daemon.profile.path / BRIDGE_FILE
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
-    ipc._restrict_permissions(path)
+    ipc.replace_restricted(tmp, path)
     daemon._addon_port = port
     log.info("pairing file written to %s (port %d)", path, port)
 

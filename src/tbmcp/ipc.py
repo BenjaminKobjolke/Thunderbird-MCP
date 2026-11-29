@@ -128,8 +128,7 @@ class DaemonInfo:
         path = self.path()
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
-        os.replace(tmp, path)
-        _restrict_permissions(path)
+        replace_restricted(tmp, path)
 
     @classmethod
     def clear(cls) -> None:
@@ -158,35 +157,58 @@ class DaemonInfo:
             cls.clear()
 
 
+def _grant_full_control(path: Path) -> None:
+    if sys.platform == "win32":
+        import subprocess
+
+        user = os.environ.get("USERNAME")
+        if not user:
+            return
+        # Full control, not (R,W): replacing this file on the next start needs DELETE.
+        try:
+            subprocess.run(
+                ["icacls", str(path), "/grant:r", f"{user}:F"],
+                check=False,
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError:
+            pass
+
+
 def _restrict_permissions(path: Path) -> None:
     """Best-effort: make the token file readable only by this user."""
     if sys.platform == "win32":
         # icacls is the only dependency-free way to drop inherited ACEs.
         import subprocess
 
-        user = os.environ.get("USERNAME")
-        if not user:
+        try:
+            subprocess.run(
+                ["icacls", str(path), "/inheritance:r"],
+                check=False,
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError:
             return
-        for args in (
-            ["icacls", str(path), "/inheritance:r"],
-            # Full control, not (R,W): os.replace over this file on the next start
-            # needs DELETE, and without it every later daemon start fails.
-            ["icacls", str(path), "/grant:r", f"{user}:F"],
-        ):
-            try:
-                subprocess.run(
-                    args,
-                    check=False,
-                    capture_output=True,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-            except OSError:
-                return
+        _grant_full_control(path)
     else:
         try:
             path.chmod(0o600)
         except OSError:
             pass
+
+
+def replace_restricted(tmp: Path, path: Path) -> None:
+    """Repair old targets with (R,W), which lacks DELETE required by os.replace."""
+    try:
+        os.replace(tmp, path)
+    except PermissionError:
+        if sys.platform != "win32" or not path.exists():
+            raise
+        _grant_full_control(path)
+        os.replace(tmp, path)
+    _restrict_permissions(path)
 
 
 def new_token() -> str:
