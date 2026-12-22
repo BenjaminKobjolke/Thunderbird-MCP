@@ -21,6 +21,7 @@ describe("H.withTimeout", () => {
 
     await assert.rejects(H.withTimeout(new Promise(() => {}), 20, "gloda search"), (ex) => {
       assert.match(String(ex.message), /gloda search timed out after 20ms/);
+      assert.equal(ex.code, "NATIVE_TIMEOUT");
       return true;
     });
   });
@@ -37,8 +38,8 @@ describe("H.withTimeout", () => {
 });
 
 /** The whole privileged API, plus the lexical helpers a test needs to drive it. */
-function experiment(globals = fakeSandbox(), extension = {}) {
-  const ctx = loadExperiment(globals);
+function experiment(globals = fakeSandbox(), extension = {}, modules = []) {
+  const ctx = loadExperiment(globals, { modules });
   const api = new ctx.tbx().getAPI({ extension }).tbx;
   return {
     api,
@@ -142,11 +143,19 @@ describe("the rest of the API surface", () => {
     const base64 = Buffer.from(input).toString("base64");
     assert.match(base64, /[+/]/);
     globals.IOUtils.exists = async (path) => path === "/out";
+    globals.IOUtils.stat = async () => ({ type: "directory" });
+    globals.PathUtils.isAbsolute = () => true;
+    globals.IOUtils.createUniqueFile = async (directory, prefix) => `${directory}/${prefix}tmp`;
+    globals.IOUtils.remove = async () => {};
     let written;
-    globals.IOUtils.write = async (path, bytes) => {
-      written = { path, bytes };
+    globals.IOUtils.write = async (_path, bytes) => {
+      written = { bytes };
     };
-    const { api } = experiment(globals);
+    globals.IOUtils.move = async (_from, to) => {
+      written.path = to;
+    };
+    // writeFile delegates to the files module's atomic writer.
+    const { api } = experiment(globals, {}, ["files"]);
 
     const result = await api.writeFile({
       directory: "/out", filename: "photo.jpg", base64, overwrite: false,
@@ -160,8 +169,9 @@ describe("the rest of the API surface", () => {
 
   it("packs a blocked write into the envelope, though it never goes through invoke", async () => {
     const globals = fakeSandbox();
-    globals.IOUtils = { ...globals.IOUtils, exists: async () => true };
-    const { api } = experiment(globals);
+    globals.IOUtils = { ...globals.IOUtils, exists: async () => true, stat: async () => ({ type: "directory" }) };
+    globals.PathUtils.isAbsolute = () => true;
+    const { api } = experiment(globals, {}, ["files"]);
 
     const failure = await rejection(
       api.writeFile({ directory: "/out", filename: "invoice.pdf", base64: "", overwrite: false })

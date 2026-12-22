@@ -57,7 +57,7 @@ packages = ["src/tbmcp"]
 "addon" = "tbmcp/_addon"
 
 [tool.hatch.build.targets.sdist]
-include = ["src/tbmcp", "addon", "docs", "tests", "README.md", "LICENSE"]
+include = ["src/tbmcp", "addon", "docs", "tests", "tools", "bootstrap.py", "README.md", "CHANGELOG.md", "LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

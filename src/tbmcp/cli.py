@@ -15,6 +15,7 @@ import os
 import sys
 from collections.abc import Sequence
 
+from .bootstrap import VERSION
 from .cli_commands import (
     _configure_logging,
     cmd_bootstrap,
@@ -36,6 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="MCP server for Thunderbird. With no subcommand, serves over stdio.",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="debug logging on stderr")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     subparsers = parser.add_subparsers(dest="command")
 
     def add_common(sub: argparse.ArgumentParser) -> None:
@@ -80,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     daemon.add_argument(
         "--force",
         action="store_true",
-        help="start even when another daemon is running (it will then stand down)",
+        help="gracefully replace an idle daemon; active or unresolved writes block replacement",
     )
     daemon.set_defaults(func=cmd_daemon)
 
@@ -154,7 +156,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     # Bare `tbmcp` is how an MCP client launches us.
-    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help", "-v", "--verbose")):
+    if not argv or (
+        argv[0].startswith("-") and argv[0] not in ("-h", "--help", "-v", "--verbose", "--version")
+    ):
         argv = ["serve", *argv]
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):

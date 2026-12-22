@@ -15,12 +15,11 @@
  *     through a window, briefly, even when the headless API is available.
  *     Inline images also need the window's editor to become MIME parts.
  *
- * When a send fails we save the composition into Drafts before closing the window.
- * A stray draft is a far smaller problem than discarding a body the caller has
- * already paid for, and the user can finish it by hand.
+ * A send error may arrive after SMTP acceptance. Leave the window accessible and
+ * report an unknown outcome, without automatically saving a rescue or retrying.
  */
 
-{
+var tbxCompose = (() => {
   const DEFAULT_LIMIT = 25;
   const SEND_MODE = { send: "sendNow", later: "sendLater" };
   const SAVE_MODE = { draft: "draft", template: "template" };
@@ -358,17 +357,6 @@
     }
   }
 
-  async function rescueDraft(tabId) {
-    try {
-      const saved = await browser.compose.saveMessage(tabId, { mode: "draft" });
-      const first = ((saved || {}).messages || [])[0];
-      return first ? first.id : null;
-    } catch (ex) {
-      tbxLog.warn("could not rescue the failed composition into Drafts:", ex.message || ex);
-      return null;
-    }
-  }
-
   async function findSaved(mode, subject, since) {
     try {
       const folders = await browser.folders.query({
@@ -447,13 +435,18 @@
         ? await browser.compose.saveMessage(tabId, { mode: SAVE_MODE[mode] })
         : await browser.compose.sendMessage(tabId, { mode: SEND_MODE[mode] });
     } catch (ex) {
-      const rescued = isSave(mode) ? null : await rescueDraft(tabId);
-      await closeTab(tabId);
+      // SMTP may already have accepted the message even if filing in Sent failed.
+      // Do not rescue, close or replay a composer after dispatch has begun.
+      if (!isSave(mode)) {
+        throw tbxError.thunderbird(
+          "The send outcome is unknown. Check the operation status; do not send again. " +
+            tbxError.readable(ex),
+          { code: "OUTCOME_UNKNOWN" }
+        );
+      }
       throw tbxError.thunderbird(
-        `${isSave(mode) ? "saving" : "sending"} failed: ${ex.message || ex}` +
-          (rescued
-            ? ` — the composed message was kept as draft ${rescued}, so nothing was lost`
-            : "")
+        "Saving failed; the compose window was left open with its content: " +
+          tbxError.readable(ex)
       );
     }
     if (subjectRead) {
@@ -469,13 +462,21 @@
     const forceHtml = needsImageWindow(params);
     params = await inlined(params);
     const details = await detailsFrom(params);
-    if (kind !== "new") {
+    if (params.signatureMode) {
+      pick(params.signatureMode, ["auto", "none"], "auto", "signatureMode");
+      if (!browser.tbx || !(await browser.tbx.appInfo()).draftEditorSupported) {
+        throw tbxError.unsupported("Update Thunderbird and install the 1.5 bridge for native drafts.",
+          { code: "UNSUPPORTED_CAPABILITY" });
+      }
+    }
+    if (kind !== "new" || params.signatureMode) {
       // Thunderbird writes the quoted or forwarded body itself; ours is merged in
       // afterwards, so it must not be part of the opening details or it would win.
       delete details.body;
       delete details.plainTextBody;
       delete details.isPlainText;
-      if (forceHtml) {
+      // Plain input does not force an HTML identity into a text editor.
+      if (forceHtml || (kind === "new" && params.isHtml)) {
         details.isPlainText = false;
       }
     }
@@ -498,6 +499,18 @@
     if (!tab || tab.id === undefined || tab.id === null) {
       throw tbxError.thunderbird("Thunderbird did not return a compose tab");
     }
+    if (params.signatureMode) {
+      try {
+        const current = kind === "new" ? await browser.compose.getComposeDetails(tab.id) :
+          await settled(tab.id);
+        const signatureStatus = await tbxSignatures.fresh(tab.id, current, kind, params);
+        return { ...tab, signatureStatus };
+      } catch (ex) {
+        // This window was created for this request and has not been handed off.
+        await closeTab(tab.id);
+        throw ex;
+      }
+    }
     if (kind !== "new") {
       const patch = bodyPatch(await settled(tab.id), params);
       if (Object.keys(patch).length) {
@@ -507,14 +520,27 @@
     return tab;
   }
 
+  async function deliverComposer(tab, mode) {
+    const result = await deliverTab(tab.id, mode);
+    if (tab.signatureStatus) result.signatureStatus = tab.signatureStatus;
+    return result;
+  }
+
   /** The shared route for a fresh message: headless when this build allows it, a
    *  window otherwise, and always a window when threading is requested. */
   async function dispatch(params, mode) {
     if (params.replyToMessageId) {
       const tab = await openComposer("reply", params.replyToMessageId, params);
-      return deliverTab(tab.id, mode);
+      return deliverComposer(tab, mode);
     }
-    if (canHeadless(mode) && !needsImageWindow(params)) {
+    // Older headless-save implementations serialize HTML as text/plain despite
+    // isPlainText:false. A native editor preserves both MIME and draft format.
+    if (
+      !params.signatureMode &&
+      canHeadless(mode) &&
+      !needsImageWindow(params) &&
+      !(isSave(mode) && params.isHtml)
+    ) {
       const details = await detailsFrom(params);
       if (!details.plainTextBody && !details.body) {
         // Thunderbird's plainTextBody || body otherwise passes null to the MIME encoder.
@@ -525,36 +551,60 @@
         }
       }
       const since = Date.now() - 2000;
-      const result = isSave(mode)
-        ? await browser.messages.saveMessage(details, { mode: SAVE_MODE[mode] })
-        : await browser.messages.sendMessage(details, { mode: SEND_MODE[mode] });
+      let result;
+      try {
+        result = isSave(mode)
+          ? await browser.messages.saveMessage(details, { mode: SAVE_MODE[mode] })
+          : await browser.messages.sendMessage(details, { mode: SEND_MODE[mode] });
+      } catch (ex) {
+        if (!isSave(mode)) {
+          throw tbxError.thunderbird(
+            "The send outcome is unknown. Check the operation status; do not send again. " +
+              tbxError.readable(ex),
+            { code: "OUTCOME_UNKNOWN" }
+          );
+        }
+        throw ex;
+      }
       return outcome(await savedResult(result, mode, details.subject, since), mode, "headless");
     }
     const tab = await openComposer("new", null, params);
-    return deliverTab(tab.id, mode);
+    return deliverComposer(tab, mode);
   }
 
   // ------------------------------------------------------------------- handlers
 
-  tbxRegistry.define("compose.send", async (params) => dispatch(params, modeOf(params)));
+  function draftParams(params, mode) {
+    if (mode !== "draft") return params;
+    return { ...params, signatureMode: params.signatureMode ?? "auto" };
+  }
 
-  tbxRegistry.define("compose.save", async (params) =>
-    dispatch(params, params.mode === "template" ? "template" : "draft")
-  );
+  tbxRegistry.define("compose.send", async (params) => {
+    const mode = modeOf(params);
+    return dispatch(draftParams(params, mode), mode);
+  });
+
+  tbxRegistry.define("compose.save", async (params) => {
+    const mode = params.mode === "template" ? "template" : "draft";
+    return dispatch(draftParams(params, mode), mode);
+  });
 
   tbxRegistry.define("compose.reply", async (params) => {
     const messageId = tbxUtil.need(params, "messageId", "int");
-    const tab = await openComposer("reply", messageId, params);
-    return deliverTab(tab.id, modeOf(params));
+    const mode = modeOf(params);
+    const tab = await openComposer("reply", messageId, draftParams(params, mode));
+    return deliverComposer(tab, mode);
   });
 
   tbxRegistry.define("compose.forward", async (params) => {
     const messageId = tbxUtil.need(params, "messageId", "int");
-    const tab = await openComposer("forward", messageId, params);
-    return deliverTab(tab.id, modeOf(params));
+    const mode = modeOf(params);
+    const tab = await openComposer("forward", messageId, draftParams(params, mode));
+    return deliverComposer(tab, mode);
   });
 
   tbxRegistry.define("compose.open", async (params) => {
+    params = draftParams(params, "draft");
     let tab;
     if (params.forwardMessageId) {
       tab = await openComposer("forward", params.forwardMessageId, params);
@@ -566,6 +616,7 @@
     const state = await browser.compose.getComposeState(tab.id).catch(() => ({}));
     return {
       tabId: tab.id,
+      signatureStatus: tab.signatureStatus,
       windowId: tab.windowId === undefined ? null : tab.windowId,
       canSendNow: state.canSendNow === undefined ? null : state.canSendNow,
       canSendLater: state.canSendLater === undefined ? null : state.canSendLater,
@@ -643,4 +694,5 @@
           "the first time a message is held back for later sending.",
     };
   });
-}
+  return { fileFromPath, outcome, closeTab, htmlFromText };
+})();

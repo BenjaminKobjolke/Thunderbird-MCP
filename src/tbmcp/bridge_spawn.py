@@ -28,7 +28,7 @@ _DAEMON_LOCAL = frozenset(
 
 
 def _daemon_local(method: str) -> bool:
-    return method in _DAEMON_LOCAL
+    return method.startswith("daemon.")
 
 
 async def spawn_daemon(profile_hint: str | None) -> None:

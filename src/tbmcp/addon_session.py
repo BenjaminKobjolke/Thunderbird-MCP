@@ -16,7 +16,7 @@ from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed
 
 from . import ipc
-from .errors import NotConnectedError, TimeoutError_, TransportError, from_wire
+from .errors import BlockedError, NotConnectedError, TimeoutError_, TransportError, from_wire
 
 log = logging.getLogger("tbmcp.daemon")
 
@@ -41,6 +41,11 @@ def error_payload(exc: BaseException) -> dict[str, Any]:
     needs = getattr(exc, "needs", None)
     if needs:
         payload["needs"] = needs
+    extra = getattr(exc, "extra", {})
+    if isinstance(extra.get("recoveryWindowOpen"), bool):
+        payload["recoveryWindowOpen"] = extra["recoveryWindowOpen"]
+    if type(extra.get("tabId")) is int:
+        payload["tabId"] = extra["tabId"]
     return payload
 
 
@@ -65,6 +70,8 @@ class AddonSession:
         self._next_id = 0
         self._pending: dict[int, _Pending] = {}
         self._closed = asyncio.Event()
+        self.uncertain: set[asyncio.Future] = set()
+        self.late_outcomes: dict[int, dict[str, Any]] = {}
 
     @property
     def has_experiment(self) -> bool:
@@ -78,6 +85,8 @@ class AddonSession:
             "namespaces": self.capabilities.get("namespaces", []),
             "connectedForSeconds": round(time.time() - self.connected_at, 1),
             "inFlight": len(self._pending),
+            "runtimeEpoch": self.hello.get("runtimeEpoch"),
+            "capabilities": self.capabilities,
         }
 
     async def call(
@@ -95,6 +104,13 @@ class AddonSession:
                 f"{method} needs the privileged half of the add-on, which did not load. "
                 "Reinstall with `tbmcp install-addon` and check Thunderbird's error console.",
                 code="NO_EXPERIMENT",
+            )
+        if method in {"search.global", "search.conversation", "messages.followups"} and (
+            method not in self.capabilities.get("methods", [])
+        ):
+            raise BlockedError(
+                f"{method} is unavailable in the connected add-on; install the matching add-on.",
+                code="UNSUPPORTED_CAPABILITY",
             )
         self._next_id += 1
         request_id = self._next_id
@@ -114,13 +130,30 @@ class AddonSession:
             self._pending.pop(request_id, None)
             raise NotConnectedError() from exc
         try:
-            return await asyncio.wait_for(pending.future, timeout=timeout)
-        except TimeoutError:
-            with contextlib.suppress(ConnectionClosed):
-                await self.ws.send(json.dumps({"t": "cancel", "id": request_id}))
+            return await asyncio.wait_for(asyncio.shield(pending.future), timeout=timeout)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            # Cancellation cannot roll a native mutation back. Keep the late
+            # response so the daemon can tell when a timed-out write has ended.
+            self.uncertain.add(pending.future)
+
+            def completed(future):
+                self.uncertain.discard(future)
+                self._pending.pop(request_id, None)
+                if not future.cancelled():
+                    error = future.exception()
+                    self.late_outcomes[request_id] = (
+                        {"error": error} if error else {"result": future.result()}
+                    )
+                    if len(self.late_outcomes) > 64:
+                        self.late_outcomes.pop(next(iter(self.late_outcomes)))
+
+            pending.future.add_done_callback(completed)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise TimeoutError_(method, timeout) from None
         finally:
-            self._pending.pop(request_id, None)
+            if pending.future not in self.uncertain:
+                self._pending.pop(request_id, None)
 
     async def pump(self, on_event: Callable[[dict[str, Any]], None]) -> None:
         """Read frames until the add-on goes away."""

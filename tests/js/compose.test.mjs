@@ -9,6 +9,14 @@ function setup({ drafts = [], pageSize = 100 } = {}) {
   const handlers = new Map();
   let current = {};
   browser.tbx.invoke = async () => ({ name: "pic.jpg", contentType: "image/jpeg", base64: "YWJj" });
+  browser.tbx.appInfo = async () => ({ draftEditorSupported: true });
+  // Stands in for signatures.js: drafts get their body merged in the native editor.
+  const tbxSignatures = {
+    fresh: async (tabId, _current, _kind, params) => {
+      if (params.body) await browser.compose.setComposeDetails(tabId, { body: params.body });
+      return "not_required";
+    },
+  };
   browser.messages = {
     saveMessage: async () => { calls.push("headlessSave"); return { messages: [] }; },
     sendMessage: async () => { calls.push("headlessSend"); return { messages: [] }; },
@@ -28,7 +36,7 @@ function setup({ drafts = [], pageSize = 100 } = {}) {
   loadScript("background/handlers/compose.js", {
     browser, tbxError: registry.tbxError, tbxUtil: registry.tbxUtil,
     tbxRegistry: { define: (name, fn) => handlers.set(name, fn) },
-    tbxLog: fakeLog(), setTimeout: (fn) => fn(),
+    tbxLog: fakeLog(), tbxSignatures, setTimeout: (fn) => fn(),
   });
   return { handlers, calls, browser, current: () => current };
 }
@@ -68,7 +76,8 @@ it("finds a saved draft even when Thunderbird omits it from saveMessage", async 
   const result = await handlers.get("compose.save")({ subject: "photo" });
   assert.equal(result.messageId, 2);
   assert.equal(result.folderPath, "/Drafts");
-  assert.equal(result.transport, "headless");
+  // Drafts are saved through the native composer so the signature is kept.
+  assert.equal(result.transport, "composeWindow");
 });
 
 it("routes raw data images through a window", async () => {
@@ -112,7 +121,12 @@ it("leaves ambiguous draft lookup unidentified", async () => {
 
 it("saves and closes the window when the subject cannot be read", async () => {
   const { handlers, browser, calls } = setup();
-  browser.compose.getComposeDetails = async () => { throw new Error("no details"); };
+  // The first read belongs to the signature step; the read before saving fails.
+  let reads = 0;
+  browser.compose.getComposeDetails = async () => {
+    if (reads++) throw new Error("no details");
+    return {};
+  };
   browser.compose.saveMessage = async () => { calls.push("save"); return { messages: [] }; };
   browser.tabs.remove = async () => { calls.push("close"); };
   browser.messages.query = async () => { calls.push("query"); return { messages: [] }; };
@@ -140,10 +154,11 @@ it("leaves an absent draft unidentified without failing the save", async () => {
 
 it("passes empty bodies explicitly to headless save and send", async () => {
   for (const [handler, params, expected] of [
-    ["compose.save", { subject: "empty" }, { body: "", plainTextBody: "", isPlainText: true }],
-    ["compose.save", { subject: "empty", body: "" }, { body: "", plainTextBody: "", isPlainText: true }],
+    // Templates and sends stay headless; drafts go through the native composer.
+    ["compose.save", { mode: "template", subject: "empty" }, { body: "", plainTextBody: "", isPlainText: true }],
+    ["compose.save", { mode: "template", subject: "empty", body: "" }, { body: "", plainTextBody: "", isPlainText: true }],
     ["compose.send", { mode: "send", body: "" }, { body: "", plainTextBody: "", isPlainText: true }],
-    ["compose.save", { isHtml: true }, { body: "", isPlainText: false }],
+    ["compose.send", { mode: "send", isHtml: true }, { body: "", isPlainText: false }],
   ]) {
     const { handlers, browser } = setup();
     let details;
@@ -166,7 +181,7 @@ it("preserves nonempty headless text and absent window bodies", async () => {
     details = value;
     return { messages: [] };
   };
-  await handlers.get("compose.save")({ body: "hello" });
+  await handlers.get("compose.save")({ mode: "template", body: "hello" });
   assert.equal(details.plainTextBody, "hello");
   assert.equal(details.isPlainText, true);
   assert.equal(Object.hasOwn(details, "body"), false);

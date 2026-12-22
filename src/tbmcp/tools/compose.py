@@ -15,11 +15,21 @@ reads annotations prompts even when its policy would otherwise auto-approve.
 
 from typing import Any, Literal
 
+from ..errors import UsageError
 from ..safety import OUTBOUND, Gate, guard_write, require
 from ..server import Registrar
-from ._common import call, dry_run
+from ._common import dry_run
 from .compose_drafts import register as register_drafts
-from .compose_fields import DeliveryFormat, Priority, _details, _mode, _result
+from .compose_fields import (
+    DeliveryFormat,
+    Priority,
+    SignatureMode,
+    _deliver,
+    _delivery_result,
+    _details,
+    _mode,
+)
+from .compose_revisions import register as register_revisions
 
 
 def register(reg: Registrar) -> None:
@@ -34,7 +44,9 @@ def register(reg: Registrar) -> None:
         attachments: list[str] | None = None,
         inline_images: dict[str, str] | None = None,
         identity_id: str | None = None,
+        signature_mode: SignatureMode = "auto",
         mode: Literal["draft", "send", "later"] | None = None,
+        request_key: str | None = None,
         reply_to_message_id: int | None = None,
         priority: Priority | None = None,
         return_receipt: bool = False,
@@ -53,9 +65,14 @@ def register(reg: Registrar) -> None:
         one — but `mail_reply` is usually what you want, since it also quotes.
         `inline_images` maps names to image paths; place `<img src="cid:NAME">` in
         an HTML body and set `is_html=true`.
+
+        Drafts use the selected identity's native signature. Supply only the
+        message text. Use signature_mode="none" to omit the automatic signature.
         """
         guard_write("send mail")
         effective = _mode(mode)
+        if effective != "draft" and signature_mode != "auto":
+            raise UsageError("signature_mode is only supported for drafts.")
         params = _details(
             to=to,
             cc=cc,
@@ -76,11 +93,13 @@ def register(reg: Registrar) -> None:
         if reply_to_message_id is not None:
             params["replyToMessageId"] = reply_to_message_id
             params["quoteOriginal"] = False
+        if effective == "draft":
+            params["signatureMode"] = signature_mode
         if dry_run_only:
             return dry_run("compose.send", params)
         require(consent, "send this message")
-        result = await call("compose.send", params, timeout=240.0)
-        return _result(result, effective, recipients=params.get("to"), subject=subject)
+        result = await _deliver("send", params, effective, request_key)
+        return _delivery_result(result, effective, recipients=params.get("to"), subject=subject)
 
     @reg.write_tool(title="Reply to a message", annotations=OUTBOUND)
     async def mail_reply(
@@ -96,7 +115,9 @@ def register(reg: Registrar) -> None:
         attachments: list[str] | None = None,
         inline_images: dict[str, str] | None = None,
         identity_id: str | None = None,
+        signature_mode: SignatureMode = "auto",
         mode: Literal["draft", "send", "later"] | None = None,
+        request_key: str | None = None,
         confirm: bool = False,
         consent: Gate("send this reply from the user's account") = None,  # type: ignore[valid-type]
     ) -> dict[str, Any]:
@@ -108,9 +129,14 @@ def register(reg: Registrar) -> None:
         derived, so leave it unset unless that is the intent.
         `inline_images` maps names to image paths; place `<img src="cid:NAME">` in
         an HTML body and set `is_html=true`.
+
+        Drafts use the selected identity's native signature. Supply only the
+        message text. Use signature_mode="none" to omit the automatic signature.
         """
         guard_write("send mail")
         effective = _mode(mode)
+        if effective != "draft" and signature_mode != "auto":
+            raise UsageError("signature_mode is only supported for drafts.")
         params = _details(
             cc=cc,
             bcc=bcc,
@@ -131,9 +157,13 @@ def register(reg: Registrar) -> None:
                 "quoteOriginal": quote_original,
             }
         )
+        if effective == "draft":
+            params["signatureMode"] = signature_mode
         require(consent, "send this reply")
-        result = await call("compose.reply", params, timeout=240.0)
-        return _result(result, effective, repliedTo=message_id, replyType=params["replyType"])
+        result = await _deliver("reply", params, effective, request_key)
+        return _delivery_result(
+            result, effective, repliedTo=message_id, replyType=params["replyType"]
+        )
 
     @reg.write_tool(title="Forward a message", annotations=OUTBOUND)
     async def mail_forward(
@@ -148,7 +178,9 @@ def register(reg: Registrar) -> None:
         attachments: list[str] | None = None,
         inline_images: dict[str, str] | None = None,
         identity_id: str | None = None,
+        signature_mode: SignatureMode = "auto",
         mode: Literal["draft", "send", "later"] | None = None,
+        request_key: str | None = None,
         confirm: bool = False,
         consent: Gate("forward this message to someone else") = None,  # type: ignore[valid-type]
     ) -> dict[str, Any]:
@@ -159,9 +191,14 @@ def register(reg: Registrar) -> None:
         covering note and goes above the forwarded text.
         `inline_images` maps names to image paths; place `<img src="cid:NAME">` in
         an HTML body and set `is_html=true`.
+
+        Drafts use the selected identity's native signature. Supply only the
+        message text. Use signature_mode="none" to omit the automatic signature.
         """
         guard_write("send mail")
         effective = _mode(mode)
+        if effective != "draft" and signature_mode != "auto":
+            raise UsageError("signature_mode is only supported for drafts.")
         params = _details(
             to=to,
             cc=cc,
@@ -181,8 +218,11 @@ def register(reg: Registrar) -> None:
                 "forwardType": "forwardInline" if forward_as == "inline" else "forwardAsAttachment",
             }
         )
+        if effective == "draft":
+            params["signatureMode"] = signature_mode
         require(consent, "forward this message")
-        result = await call("compose.forward", params, timeout=240.0)
-        return _result(result, effective, forwarded=message_id, forwardAs=forward_as)
+        result = await _deliver("forward", params, effective, request_key)
+        return _delivery_result(result, effective, forwarded=message_id, forwardAs=forward_as)
 
     register_drafts(reg)
+    register_revisions(reg)

@@ -6,9 +6,9 @@
 import re
 from typing import Any, Literal
 
-from ..errors import UsageError
+from ..errors import UnsupportedError, UsageError
 from ..safety import current_settings
-from ._common import one_of
+from ._common import call, one_of, status
 
 MODES = ("draft", "send", "later")
 
@@ -22,6 +22,7 @@ _MAILBOX = re.compile(r"^[^\s@<>,;]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.
 _HEADER_NAME = re.compile(r"^(?:X-(?!Mozilla-)[A-Za-z0-9-]+|MSIP_Labels)$", re.IGNORECASE)
 _INLINE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
+SignatureMode = Literal["auto", "none"]
 Priority = Literal["lowest", "low", "normal", "high", "highest"]
 DeliveryFormat = Literal["auto", "plaintext", "html", "both"]
 
@@ -190,11 +191,12 @@ def _result(raw: dict[str, Any], mode: str, **extra: Any) -> dict[str, Any]:
             if folder
             else "; Thunderbird did not report where. Find it with mail_search by subject"
         )
-        payload["note"] = (
-            f"Nothing was sent. The message is saved as a {mode}{location}. "
-            "Tell the user it is waiting for them to read over, and repeat the call "
-            'with mode="send" only once they have agreed.'
-        )
+        payload["note"] = f"Nothing was sent. The message is saved as a {mode}{location}."
+        if mode == "draft":
+            payload["note"] += (
+                " Review the saved revision with mail_draft_preview. After approval, "
+                "use mail_draft_send to send that exact draft with its signature."
+            )
     elif mode == "later":
         payload["note"] = (
             "Queued in the Outbox and not yet delivered. Thunderbird sends it on the "
@@ -202,5 +204,51 @@ def _result(raw: dict[str, Any], mode: str, **extra: Any) -> dict[str, Any]:
         )
     else:
         payload["note"] = "Sent. It has left the machine and cannot be recalled."
+    if "signatureStatus" in raw:
+        payload["signatureStatus"] = raw["signatureStatus"]
     payload.update(extra)
     return payload
+
+
+def _request_key(value: str | None, *, required: bool = False) -> str | None:
+    if value is None and not required:
+        return None
+    if not isinstance(value, str) or not value.strip() or len(value) > 200:
+        raise UsageError("request_key must be a non-empty string of at most 200 characters.")
+    return value
+
+
+async def _require_signatures() -> None:
+    # An older daemon forwards extra fields unchanged, and a pre-1.5 add-on
+    # would silently discard them. Check on both sides of the daemon boundary.
+    state = await status()
+    if not state.get("connected"):
+        state = await call("daemon.waitForThunderbird", {"timeout": 15}, timeout=20)
+    features = ((state.get("thunderbird") or {}).get("capabilities") or {}).get("features") or {}
+    if not features.get("draftSignaturesV1"):
+        raise UnsupportedError(
+            "Safe drafts need the 1.5 bridge. Run tbmcp install-addon and restart Thunderbird.",
+            code="UNSUPPORTED_CAPABILITY",
+        )
+
+
+async def _deliver(kind: str, params: dict[str, Any], mode: str, request_key: str | None):
+    if mode == "draft":
+        await _require_signatures()
+    if mode in ("send", "later") or request_key is not None:
+        return await call(
+            "daemon.operations.submit",
+            {"kind": kind, "requestKey": _request_key(request_key), "params": params},
+            timeout=240.0,
+        )
+    return await call(f"compose.{kind}", params, timeout=240.0)
+
+
+def _delivery_result(raw: dict[str, Any], mode: str, **extra: Any) -> dict[str, Any]:
+    if mode in ("send", "later") or "operationId" in raw or "status" in raw:
+        # The operation may still be running, or its outcome may be unknown.
+        # Never infer successful sending from the requested mode.
+        if mode == "draft" and raw.get("status") == "succeeded":
+            return {**_result(raw, mode, **extra), **raw, "mode": mode}
+        return {**extra, **raw, "mode": mode}
+    return _result(raw, mode, **extra)

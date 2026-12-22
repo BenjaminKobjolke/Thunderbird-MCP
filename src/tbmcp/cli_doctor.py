@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import configparser
 import json
 import sys
 
@@ -64,6 +65,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     from . import addon_build, addon_install
     from .bridge import Bridge
     from .bridge_spawn import set_shared_bridge
+    from .doctor import diagnose
     from .ipc import DaemonInfo, daemon_log_path
     from .profile import find_profile, list_profiles
     from .profile_data import ProfileSnapshot
@@ -72,18 +74,26 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     settings = _settings_from_args(args)
     report: dict[str, object] = {"python": sys.version.split()[0], "executable": sys.executable}
 
-    profiles = list_profiles()
+    try:
+        profiles = list_profiles()
+        profile = find_profile(settings.profile)
+    except (configparser.Error, OSError, ValueError):
+        profiles = []
+        profile = None
+        report["profileError"] = "The Thunderbird profile list is unreadable."
     report["profilesFound"] = [
         {"name": p.name, "path": str(p.path), "default": p.is_default} for p in profiles
     ]
-    profile = find_profile(settings.profile)
     report["profileSelected"] = str(profile.path) if profile else None
     report["profileSource"] = profile.source if profile else None
     if profile:
         report["addonBuild"] = addon_build.build_check(profile.path)
-        snapshot = ProfileSnapshot.load(profile)
-        report["accountsOnDisk"] = len(snapshot.accounts())
-        report["outgoingServersOnDisk"] = len(snapshot.outgoing_servers())
+        try:
+            snapshot = ProfileSnapshot.load(profile)
+            report["accountsOnDisk"] = len(snapshot.accounts())
+            report["outgoingServersOnDisk"] = len(snapshot.outgoing_servers())
+        except (OSError, TypeError, ValueError):
+            report["accountsOnDisk"] = None
         report["glodaDatabase"] = profile.gloda_db.is_file()
         report["bridgeFile"] = profile.bridge_file.is_file()
         # Written by the add-on at startup. Its absence, when the add-on is installed
@@ -93,7 +103,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 report["addonStatus"] = json.loads(
                     profile.addon_status_file.read_text(encoding="utf-8")
                 )
-            except (OSError, json.JSONDecodeError) as exc:
+                if not isinstance(report["addonStatus"], dict):
+                    raise ValueError("Invalid startup report")
+            except (OSError, ValueError) as exc:
                 report["addonStatus"] = {"error": str(exc)}
         else:
             report["addonStatus"] = None
@@ -136,7 +148,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             report["tbStatusCall"] = {"error": f"{type(exc).__name__}: {exc}"}
         finally:
             set_shared_bridge(None)
-            await bridge.close()
+            try:
+                report["health"] = await diagnose(
+                    bridge,
+                    profile,
+                    report["bridge"],
+                    startup=report.get("addonStatus"),
+                    tool_call=report.get("tbStatusCall") or {},
+                )
+            finally:
+                await bridge.close()
 
     asyncio.run(probe())
 

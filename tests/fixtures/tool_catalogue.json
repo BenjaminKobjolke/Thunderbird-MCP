@@ -3,7 +3,7 @@
     {
       "name": "mail_search",
       "title": "Search mail",
-      "description": "Search the user's mail. Combine `full_text` with any filters below.\n\n`full_text` uses Thunderbird's global index and searches headers and bodies\nof already-indexed messages; `subject`/`author`/`body` are substring matches\nevaluated per folder. Dates are ISO-8601. Results come newest first; `sort`\n\"oldest\" reverses that, \"none\" returns folder storage order (faster on huge\nresult sets). Results are summaries — call\n`mail_get` for a body. Continue with `cursor=nextCursor`. A first page\ncarries `scope` — the folder and account ids the query covered — so an empty\nresult can be read against what was actually searched.",
+      "description": "Search the user's mail. Combine `full_text` with any filters below.\n\n`full_text` uses Thunderbird's global index and searches headers and bodies\nof already-indexed messages; `subject`/`author`/`body` are substring matches\nevaluated per folder. Dates are ISO-8601. Results come newest first; `sort`\n\"oldest\" reverses that, \"none\" returns folder storage order (faster on huge\nresult sets). Results are summaries — call\n`mail_get` for a body. Continue with `cursor=nextCursor`. A first page\ncarries requestedScope and coverage. Requested folders are not proof that\nevery message body is available or indexed.",
       "inputSchema": {
         "properties": {
           "full_text": {
@@ -900,6 +900,431 @@
         "idempotentHint": false,
         "openWorldHint": false
       }
+    },
+    {
+      "name": "mail_batch_preview",
+      "title": "Preview a reversible batch",
+      "description": "Preview changes to up to 500 messages without changing mail.\n\nA plan fixes the exact messages and expires after 15 minutes. Mark changes\nread/flagged state and tags; move supports concrete folders in one account.\nAny invalid message prevents applying the plan. History and undo metadata\nstay local for seven days; message bodies are never stored in the journal.\n`changes` accepts read, flagged, add_tags and remove_tags. The separate\nfields are aliases; do not combine them with a changes object.",
+      "inputSchema": {
+        "properties": {
+          "message_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Message Ids",
+            "type": "array"
+          },
+          "action": {
+            "enum": [
+              "mark",
+              "move"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "changes": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Changes"
+          },
+          "destination_folder_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Destination Folder Id"
+          },
+          "read": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Read"
+          },
+          "flagged": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Flagged"
+          },
+          "add_tags": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Add Tags"
+          },
+          "remove_tags": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Remove Tags"
+          }
+        },
+        "required": [
+          "message_ids",
+          "action"
+        ],
+        "title": "mail_batch_previewArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "mail_batch_apply",
+      "title": "Apply a reviewed batch",
+      "description": "Apply a preview once and return its operation id for tb_operation_status.\n\nRepeating the same plan returns the existing operation, never a second job.\nConflicts are reported per message. An uncertain outcome stops further work.",
+      "inputSchema": {
+        "properties": {
+          "plan_id": {
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "confirm": {
+            "default": false,
+            "title": "Confirm",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "plan_id"
+        ],
+        "title": "mail_batch_applyArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "mail_batch_undo",
+      "title": "Undo a completed batch",
+      "description": "Undo confirmed batch changes whose touched fields have not changed again.\n\nMessages changed by someone else are reported as conflicts. Unknown results\nare never guessed. Repeating the call returns the existing undo operation.",
+      "inputSchema": {
+        "properties": {
+          "operation_id": {
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "confirm": {
+            "default": false,
+            "title": "Confirm",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "operation_id"
+        ],
+        "title": "mail_batch_undoArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "mail_followups",
+      "title": "Find conversations awaiting a reply",
+      "description": "Find possible follow-ups using outgoing mail and indexed reply headers.\n\nA candidate is not proof that a reply is required. By default inspect the\nlast 30 days for conversations waiting at least seven days. Human replies\nclose a conversation; automatic replies, mailing lists and self-only mail\nare excluded. Results name their evidence and incomplete coverage. No\nmessage is sent and no reminder is created. Continue with only cursor and\nlimit; snapshots expire after five minutes.",
+      "inputSchema": {
+        "properties": {
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Account Id"
+          },
+          "lookback_days": {
+            "default": 30,
+            "title": "Lookback Days",
+            "type": "integer"
+          },
+          "waiting_days": {
+            "default": 7,
+            "title": "Waiting Days",
+            "type": "integer"
+          },
+          "limit": {
+            "default": 25,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cursor"
+          }
+        },
+        "title": "mail_followupsArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "mail_attachments_plan",
+      "title": "Preview attachment downloads",
+      "description": "Preview attachment downloads from up to 100 selected messages.\n\nThe existing absolute directory, source attachments and safe collision-free\nnames are frozen for 15 minutes. Filters use filename substrings and exact\nMIME types, not PDF contents. Limits are 200 attachments, 25 MiB per file and\n250 MiB total. Invalid selections must be corrected before saving.",
+      "inputSchema": {
+        "properties": {
+          "message_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Message Ids",
+            "type": "array"
+          },
+          "directory": {
+            "title": "Directory",
+            "type": "string"
+          },
+          "filename_contains": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Filename Contains"
+          },
+          "content_types": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Content Types"
+          }
+        },
+        "required": [
+          "message_ids",
+          "directory"
+        ],
+        "title": "mail_attachments_planArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "mail_attachments_save",
+      "title": "Save reviewed attachments",
+      "description": "Save a frozen attachment plan once, without overwriting existing files.\n\nReturns an operation id for tb_operation_status. Repeating the same plan\nreturns the existing job. Results identify each source, path and checksum;\nsuccessfully written files are not automatically deleted on cancellation.",
+      "inputSchema": {
+        "properties": {
+          "plan_id": {
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "confirm": {
+            "default": false,
+            "title": "Confirm",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "plan_id"
+        ],
+        "title": "mail_attachments_saveArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "tb_operation_status",
+      "title": "Inspect an operation",
+      "description": "Inspect a queued, completed or uncertain operation without repeating it.",
+      "inputSchema": {
+        "properties": {
+          "operation_id": {
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cursor"
+          },
+          "limit": {
+            "default": 50,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "operation_id"
+        ],
+        "title": "tb_operation_statusArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "tb_operation_list",
+      "title": "Recent operation history",
+      "description": "List this profile's local, body-free operation history for the last seven days.",
+      "inputSchema": {
+        "properties": {
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cursor"
+          },
+          "limit": {
+            "default": 20,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "title": "tb_operation_listArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "tb_operation_cancel",
+      "title": "Stop remaining operation steps",
+      "description": "Stop steps not yet started. A send already dispatched cannot be recalled.",
+      "inputSchema": {
+        "properties": {
+          "operation_id": {
+            "title": "Operation Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation_id"
+        ],
+        "title": "tb_operation_cancelArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
     }
   ],
   "folders": [
@@ -1631,7 +2056,7 @@
     {
       "name": "mail_send",
       "title": "Send or draft a message",
-      "description": "Write a message. Saves a reviewable draft unless `mode=\"send\"`.\n\n`mode=\"later\"` queues it in the Outbox instead. Recipients are one address per\nlist entry. `attachments` are paths to files on this machine. A draft still\nasks for confirmation, because the identical call with `mode=\"send\"` would\ndeliver it. Set `reply_to_message_id` to thread the message under an existing\none — but `mail_reply` is usually what you want, since it also quotes.\n`inline_images` maps names to image paths; place `<img src=\"cid:NAME\">` in\nan HTML body and set `is_html=true`.",
+      "description": "Write a message. Saves a reviewable draft unless `mode=\"send\"`.\n\n`mode=\"later\"` queues it in the Outbox instead. Recipients are one address per\nlist entry. `attachments` are paths to files on this machine. A draft still\nasks for confirmation, because the identical call with `mode=\"send\"` would\ndeliver it. Set `reply_to_message_id` to thread the message under an existing\none — but `mail_reply` is usually what you want, since it also quotes.\n`inline_images` maps names to image paths; place `<img src=\"cid:NAME\">` in\nan HTML body and set `is_html=true`.\n\nDrafts use the selected identity's native signature. Supply only the\nmessage text. Use signature_mode=\"none\" to omit the automatic signature.",
       "inputSchema": {
         "properties": {
           "to": {
@@ -1726,6 +2151,15 @@
             "default": null,
             "title": "Identity Id"
           },
+          "signature_mode": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "none"
+            ],
+            "title": "Signature Mode",
+            "type": "string"
+          },
           "mode": {
             "anyOf": [
               {
@@ -1742,6 +2176,18 @@
             ],
             "default": null,
             "title": "Mode"
+          },
+          "request_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Request Key"
           },
           "reply_to_message_id": {
             "anyOf": [
@@ -1842,7 +2288,7 @@
     {
       "name": "mail_reply",
       "title": "Reply to a message",
-      "description": "Reply to a message. Saves a reviewable draft unless `mode=\"send\"`.\n\nThunderbird derives the recipients, the subject and the quoted original;\n`body` goes above the quote. `reply_all` copies everyone, `reply_to_list`\nanswers the mailing list. Passing `cc` replaces the addresses Thunderbird\nderived, so leave it unset unless that is the intent.\n`inline_images` maps names to image paths; place `<img src=\"cid:NAME\">` in\nan HTML body and set `is_html=true`.",
+      "description": "Reply to a message. Saves a reviewable draft unless `mode=\"send\"`.\n\nThunderbird derives the recipients, the subject and the quoted original;\n`body` goes above the quote. `reply_all` copies everyone, `reply_to_list`\nanswers the mailing list. Passing `cc` replaces the addresses Thunderbird\nderived, so leave it unset unless that is the intent.\n`inline_images` maps names to image paths; place `<img src=\"cid:NAME\">` in\nan HTML body and set `is_html=true`.\n\nDrafts use the selected identity's native signature. Supply only the\nmessage text. Use signature_mode=\"none\" to omit the automatic signature.",
       "inputSchema": {
         "properties": {
           "message_id": {
@@ -1957,6 +2403,15 @@
             "default": null,
             "title": "Identity Id"
           },
+          "signature_mode": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "none"
+            ],
+            "title": "Signature Mode",
+            "type": "string"
+          },
           "mode": {
             "anyOf": [
               {
@@ -1973,6 +2428,18 @@
             ],
             "default": null,
             "title": "Mode"
+          },
+          "request_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Request Key"
           },
           "confirm": {
             "default": false,
@@ -1998,7 +2465,7 @@
     {
       "name": "mail_forward",
       "title": "Forward a message",
-      "description": "Forward a message. Saves a reviewable draft unless `mode=\"send\"`.\n\n`inline` quotes the original in the body; `attachment` attaches it as a\n`.eml`, which preserves the headers a recipient may need. `body` is your\ncovering note and goes above the forwarded text.\n`inline_images` maps names to image paths; place `<img src=\"cid:NAME\">` in\nan HTML body and set `is_html=true`.",
+      "description": "Forward a message. Saves a reviewable draft unless `mode=\"send\"`.\n\n`inline` quotes the original in the body; `attachment` attaches it as a\n`.eml`, which preserves the headers a recipient may need. `body` is your\ncovering note and goes above the forwarded text.\n`inline_images` maps names to image paths; place `<img src=\"cid:NAME\">` in\nan HTML body and set `is_html=true`.\n\nDrafts use the selected identity's native signature. Supply only the\nmessage text. Use signature_mode=\"none\" to omit the automatic signature.",
       "inputSchema": {
         "properties": {
           "message_id": {
@@ -2122,6 +2589,15 @@
             "default": null,
             "title": "Identity Id"
           },
+          "signature_mode": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "none"
+            ],
+            "title": "Signature Mode",
+            "type": "string"
+          },
           "mode": {
             "anyOf": [
               {
@@ -2138,6 +2614,18 @@
             ],
             "default": null,
             "title": "Mode"
+          },
+          "request_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Request Key"
           },
           "confirm": {
             "default": false,
@@ -2163,7 +2651,7 @@
     {
       "name": "mail_draft_save",
       "title": "Save a draft or template",
-      "description": "Save a message without sending it, as a draft or a template.\n\nNothing leaves the machine, so this is not gated — a draft is exactly the\nthing to produce when you want the user to review before anything is sent.\nA template is the reusable kind: Thunderbird keeps it in Templates and opens\na copy when the user picks it. Recipients are optional here, unlike a send.\n`inline_images` maps names to image paths; place `<img src=\"cid:NAME\">` in\nan HTML body and set `is_html=true`.",
+      "description": "Save a message without sending it, as a draft or a template.\n\nNothing leaves the machine, so this is not gated — a draft is exactly the\nthing to produce when you want the user to review before anything is sent.\nA template is the reusable kind: Thunderbird keeps it in Templates and opens\na copy when the user picks it. Recipients are optional here, unlike a send.\n`inline_images` maps names to image paths; place `<img src=\"cid:NAME\">` in\nan HTML body and set `is_html=true`.\n\nDrafts use the selected identity's native signature. Supply only the\nmessage text. Use signature_mode=\"none\" to omit the automatic signature.",
       "inputSchema": {
         "properties": {
           "subject": {
@@ -2290,6 +2778,15 @@
             ],
             "default": null,
             "title": "Identity Id"
+          },
+          "signature_mode": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "none"
+            ],
+            "title": "Signature Mode",
+            "type": "string"
           }
         },
         "title": "mail_draft_saveArguments",
@@ -2306,7 +2803,7 @@
     {
       "name": "mail_compose_open",
       "title": "Open a compose window",
-      "description": "Open a populated compose window for the user to finish by hand.\n\nThe right answer whenever the wording matters more than the automation, or\nwhen the user declined a send: they get the draft in front of them with the\ncursor in it. Nothing is sent or saved, and the user sees the window appear,\nso this is not gated.\n`inline_images` maps names to image paths; place `<img src=\"cid:NAME\">` in\nan HTML body and set `is_html=true`.",
+      "description": "Open a populated compose window for the user to finish by hand.\n\nThe right answer whenever the wording matters more than the automation, or\nwhen the user declined a send: they get the draft in front of them with the\ncursor in it. Nothing is sent or saved, and the user sees the window appear,\nso this is not gated.\n`inline_images` maps names to image paths; place `<img src=\"cid:NAME\">` in\nan HTML body and set `is_html=true`.\n\nDrafts use the selected identity's native signature. Supply only the\nmessage text. Use signature_mode=\"none\" to omit the automatic signature.",
       "inputSchema": {
         "properties": {
           "to": {
@@ -2425,6 +2922,15 @@
             "default": null,
             "title": "Identity Id"
           },
+          "signature_mode": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "none"
+            ],
+            "title": "Signature Mode",
+            "type": "string"
+          },
           "reply_to_message_id": {
             "anyOf": [
               {
@@ -2493,18 +2999,554 @@
         "idempotentHint": true,
         "openWorldHint": false
       }
+    },
+    {
+      "name": "mail_draft_preview",
+      "title": "Preview a proposed or saved draft",
+      "description": "Review recipients, sender, content, signature, files and warnings without saving.\n\nSupply a message_id or draft_ref to inspect a saved revision, or new draft\nfields to predict the signature and check attachment paths without opening\na composer. expected_identity_id checks the sender in either case.",
+      "inputSchema": {
+        "properties": {
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Message Id"
+          },
+          "draft_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Draft Ref"
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Subject"
+          },
+          "body": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Body"
+          },
+          "to": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "To"
+          },
+          "cc": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cc"
+          },
+          "bcc": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Bcc"
+          },
+          "is_html": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Is Html"
+          },
+          "attachments": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Attachments"
+          },
+          "identity_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Identity Id"
+          },
+          "signature_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "none"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Signature Mode"
+          },
+          "expected_identity_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expected Identity Id"
+          }
+        },
+        "title": "mail_draft_previewArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "mail_draft_get",
+      "title": "Read a saved draft",
+      "description": "Read a saved draft and its revision without opening a composer.\n\nPass exactly one reference. Protected or oversized drafts return metadata\nwith editable=false; a preview must never be used as a replacement body.\nUnsaved changes in an open Thunderbird window are not this saved snapshot.",
+      "inputSchema": {
+        "properties": {
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Message Id"
+          },
+          "draft_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Draft Ref"
+          }
+        },
+        "title": "mail_draft_getArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "mail_draft_update",
+      "title": "Update a saved draft",
+      "description": "Update the saved draft only if its reviewed revision is still current.\n\nOmitted fields stay unchanged; an empty recipient list clears that field.\nSupply authored text in the existing format. Preserve keeps the saved\nsignature and warns if absent. Use signature_mode=\"add\" to insert a missing\naccount signature, or \"replace\" for the entire body including quotes and\nsignature. Sender identity cannot change. If the user's composer is open,\nreturn DRAFT_BUSY and leave the window for the user to save or close.\nReuse request_key to retrieve an operation without applying it twice.\n`changes` accepts subject, body, to, cc, bcc, add_attachments and\nremove_attachment_refs. Separate fields are aliases; use one form only.",
+      "inputSchema": {
+        "properties": {
+          "draft_ref": {
+            "title": "Draft Ref",
+            "type": "string"
+          },
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "string"
+          },
+          "request_key": {
+            "title": "Request Key",
+            "type": "string"
+          },
+          "changes": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Changes"
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Subject"
+          },
+          "body": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Body"
+          },
+          "to": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "To"
+          },
+          "cc": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cc"
+          },
+          "bcc": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Bcc"
+          },
+          "add_attachments": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Add Attachments"
+          },
+          "remove_attachment_refs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Remove Attachment Refs"
+          },
+          "signature_mode": {
+            "default": "preserve",
+            "enum": [
+              "preserve",
+              "add",
+              "replace"
+            ],
+            "title": "Signature Mode",
+            "type": "string"
+          }
+        },
+        "required": [
+          "draft_ref",
+          "expected_revision",
+          "request_key"
+        ],
+        "title": "mail_draft_updateArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "mail_draft_send",
+      "title": "Send the reviewed saved draft",
+      "description": "Send exactly the saved draft revision the user reviewed, or queue it.\n\nA changed or open draft is refused. Reuse request_key after interruption;\nunknown means sending may have occurred and must not be retried with a new\nkey. mode=later queues in Outbox, not at a scheduled date.",
+      "inputSchema": {
+        "properties": {
+          "draft_ref": {
+            "title": "Draft Ref",
+            "type": "string"
+          },
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "string"
+          },
+          "request_key": {
+            "title": "Request Key",
+            "type": "string"
+          },
+          "mode": {
+            "default": "send",
+            "enum": [
+              "send",
+              "later"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "confirm": {
+            "default": false,
+            "title": "Confirm",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "draft_ref",
+          "expected_revision",
+          "request_key"
+        ],
+        "title": "mail_draft_sendArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "tb_operation_status",
+      "title": "Inspect an operation",
+      "description": "Inspect a queued, completed or uncertain operation without repeating it.",
+      "inputSchema": {
+        "properties": {
+          "operation_id": {
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cursor"
+          },
+          "limit": {
+            "default": 50,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "operation_id"
+        ],
+        "title": "tb_operation_statusArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "tb_operation_list",
+      "title": "Recent operation history",
+      "description": "List this profile's local, body-free operation history for the last seven days.",
+      "inputSchema": {
+        "properties": {
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cursor"
+          },
+          "limit": {
+            "default": 20,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "title": "tb_operation_listArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "tb_operation_cancel",
+      "title": "Stop remaining operation steps",
+      "description": "Stop steps not yet started. A send already dispatched cannot be recalled.",
+      "inputSchema": {
+        "properties": {
+          "operation_id": {
+            "title": "Operation Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation_id"
+        ],
+        "title": "tb_operation_cancelArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
     }
   ],
   "search": [
     {
       "name": "search_global",
       "title": "Search everything",
-      "description": "Ranked full-corpus search across every indexed folder and account.\n\nBest for open questions — \"what did we agree about the shipment\", \"anything\nfrom the accountant about VAT\". Results carry a relevance score and a\nconversation id you can pass to `search_conversation`. For precise filters\n(one folder, unread only, a date range) use `mail_search` instead.\n\nIf this returns nothing unexpectedly, call `search_index_status`: the global\nindexer can be disabled or still catching up.\n\n`matched` is how many of the retrieved messages matched, and it is the\ntotal only when `truncated` is absent; a truncated search ranked as deep\nas it could and there may be more below. `unmatchableTerms` names words\nthe index cannot look up at all — anything that breaks into pieces of\nfewer than three characters, like \"2.0\" — and because every term has to\nmatch, one of those is enough to empty the result.",
+      "description": "Ranked search of indexed mail, with stable snapshot pagination.\n\nStart with `query`, optionally scoped to a folder. Continue with only\n`cursor=nextCursor` and `limit`; a snapshot expires after five minutes or\na Thunderbird restart. `offset` remains for older callers. Coverage is\nindexed mail only, never a claim that the whole mailbox was searched.\n`partialReasons` explains retrieval limits or unavailable index terms.\n`alternativeSearch` suggests a literal subject search without running it\nor silently changing the original query's meaning.\nOlder add-ons retain live offset pages with `snapshotSupported=false`.",
       "inputSchema": {
         "properties": {
           "query": {
-            "title": "Query",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Query"
           },
           "limit": {
             "default": 25,
@@ -2527,11 +3569,20 @@
             ],
             "default": null,
             "title": "Folder Id"
+          },
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cursor"
           }
         },
-        "required": [
-          "query"
-        ],
         "title": "search_globalArguments",
         "type": "object"
       },
@@ -2546,7 +3597,7 @@
     {
       "name": "search_conversation",
       "title": "Read a whole conversation",
-      "description": "Every message in one thread, oldest first, across folders and accounts.\n\nGive either a `message_id` from `mail_search` or an RFC `header_message_id`.\nThis is how you reconstruct a discussion that spans Inbox, Sent and an\narchive folder without three separate searches.",
+      "description": "Read a conversation oldest first, across indexed folders and accounts.\n\nStart with one message identifier. Continue with only cursor=nextCursor\nand limit. A snapshot holds at most 1,000 messages and expires after five\nminutes; a truncated conversation is explicitly reported.",
       "inputSchema": {
         "properties": {
           "message_id": {
@@ -2577,6 +3628,18 @@
             "default": 100,
             "title": "Limit",
             "type": "integer"
+          },
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cursor"
           }
         },
         "title": "search_conversationArguments",
@@ -5957,7 +7020,7 @@
     {
       "name": "identity_set_signature",
       "title": "Set an identity's signature",
-      "description": "Replace an identity's signature text, or point it at a file.\n\nPass `signature` for inline text (set `is_html` when it contains markup), or\n`file_path` for a signature file on this machine — the two are mutually\nexclusive in Thunderbird. `attach=false` keeps the text but stops appending\nit; `below_quote` controls whether the signature sits under a quoted reply.",
+      "description": "Replace an identity's signature text, or point it at a file.\n\nPass `signature` for inline text (set `is_html` when it contains markup), or\n`file_path` for a signature file on this machine — the two are mutually\nexclusive in Thunderbird. `attach=false` disables a file signature. To clear\ninline text explicitly pass an empty signature. To omit a signature on one\ndraft use signature_mode=\"none\". `below_quote` controls reply placement.",
       "inputSchema": {
         "properties": {
           "identity_key": {
@@ -6754,6 +7817,125 @@
   ],
   "admin": [
     {
+      "name": "tb_operation_status",
+      "title": "Inspect an operation",
+      "description": "Inspect a queued, completed or uncertain operation without repeating it.",
+      "inputSchema": {
+        "properties": {
+          "operation_id": {
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cursor"
+          },
+          "limit": {
+            "default": 50,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "operation_id"
+        ],
+        "title": "tb_operation_statusArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "tb_operation_list",
+      "title": "Recent operation history",
+      "description": "List this profile's local, body-free operation history for the last seven days.",
+      "inputSchema": {
+        "properties": {
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cursor"
+          },
+          "limit": {
+            "default": 20,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "title": "tb_operation_listArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "tb_operation_cancel",
+      "title": "Stop remaining operation steps",
+      "description": "Stop steps not yet started. A send already dispatched cannot be recalled.",
+      "inputSchema": {
+        "properties": {
+          "operation_id": {
+            "title": "Operation Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation_id"
+        ],
+        "title": "tb_operation_cancelArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "tb_doctor",
+      "title": "Thunderbird Doctor",
+      "description": "Diagnose the bridge, accounts, SMTP settings, signatures, drafts, index and recent errors.\n\nReturns checks with status, impact and suggested actions. Uses the selected\nprofile when live inspection is unavailable. Never repairs, sends mail or\nconnects to mail servers. Console text and signature content stay private.",
+      "inputSchema": {
+        "properties": {},
+        "title": "tb_doctorArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
       "name": "tb_status",
       "title": "Thunderbird connection status",
       "description": "Whether Thunderbird is attached, and which halves of the add-on loaded.\n\nAnswered by the local daemon. Just after the daemon starts, if Thunderbird is\nrunning, wait up to about 45 seconds for its add-on to attach. If Thunderbird\nis closed, answer at once with `state: \"not-running\"`. The `state` field tells\ncallers whether to ask the user to start Thunderbird or call `tb_wait`.",
@@ -6796,7 +7978,7 @@
     {
       "name": "tb_events",
       "title": "Recent Thunderbird events",
-      "description": "Read buffered Thunderbird notifications: new mail, folder and account changes.\n\nPoll with `since=latestSeq` from the previous call to see only what is new.\nThe daemon keeps a few hundred events, so a long gap between polls can drop\nsome — `latestSeq` jumping by more than you received is how you tell.",
+      "description": "Read buffered Thunderbird notifications: new mail, folder and account changes.\n\nContinue with `cursor=nextCursor`. `gap` and `resyncRequired` explain lost\nhistory; an old-session cursor is rejected. Legacy since=latestSeq is\nsupported but cannot identify a previous daemon session.",
       "inputSchema": {
         "properties": {
           "since": {
@@ -6808,6 +7990,18 @@
             "default": 50,
             "title": "Limit",
             "type": "integer"
+          },
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cursor"
           }
         },
         "title": "tb_eventsArguments",

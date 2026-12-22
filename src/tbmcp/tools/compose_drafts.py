@@ -6,7 +6,7 @@ from ..errors import UsageError
 from ..safety import MUTATING, guard_write
 from ..server import Registrar
 from ._common import call, clamp, message_summary, one_of, page
-from .compose_fields import _details, _result
+from .compose_fields import SignatureMode, _details, _require_signatures, _result
 
 
 def register(reg: Registrar) -> None:
@@ -22,6 +22,7 @@ def register(reg: Registrar) -> None:
         attachments: list[str] | None = None,
         inline_images: dict[str, str] | None = None,
         identity_id: str | None = None,
+        signature_mode: SignatureMode = "auto",
     ) -> dict[str, Any]:
         """Save a message without sending it, as a draft or a template.
 
@@ -31,6 +32,9 @@ def register(reg: Registrar) -> None:
         a copy when the user picks it. Recipients are optional here, unlike a send.
         `inline_images` maps names to image paths; place `<img src="cid:NAME">` in
         an HTML body and set `is_html=true`.
+
+        Drafts use the selected identity's native signature. Supply only the
+        message text. Use signature_mode="none" to omit the automatic signature.
         """
         guard_write("save drafts")
         params = _details(
@@ -45,8 +49,26 @@ def register(reg: Registrar) -> None:
             identity_id=identity_id,
         )
         params["mode"] = one_of(kind, ("draft", "template"), field="kind", default="draft")
+        if kind == "draft":
+            await _require_signatures()
+            params["signatureMode"] = signature_mode
+        elif signature_mode != "auto":
+            raise UsageError("signature_mode is only supported for drafts.")
         result = await call("compose.save", params, timeout=120.0)
-        return _result(result, params["mode"])
+        payload = _result(result, params["mode"])
+        if kind == "draft" and result.get("messageId") is not None:
+            try:
+                snapshot = await call(
+                    "daemon.drafts.get", {"messageId": result["messageId"]}, timeout=120.0
+                )
+                for key in ("draftRef", "revision", "editable", "sendable"):
+                    if key in snapshot:
+                        payload[key] = snapshot[key]
+            except Exception:
+                # Saving already succeeded. Failure to register the optional handle
+                # must not invite a retry that creates another draft.
+                payload["draftHandleAvailable"] = False
+        return payload
 
     @reg.write_tool(title="Open a compose window", annotations=MUTATING, interactive=False)
     async def mail_compose_open(
@@ -59,6 +81,7 @@ def register(reg: Registrar) -> None:
         attachments: list[str] | None = None,
         inline_images: dict[str, str] | None = None,
         identity_id: str | None = None,
+        signature_mode: SignatureMode = "auto",
         reply_to_message_id: int | None = None,
         forward_message_id: int | None = None,
         reply_all: bool = False,
@@ -72,6 +95,9 @@ def register(reg: Registrar) -> None:
         so this is not gated.
         `inline_images` maps names to image paths; place `<img src="cid:NAME">` in
         an HTML body and set `is_html=true`.
+
+        Drafts use the selected identity's native signature. Supply only the
+        message text. Use signature_mode="none" to omit the automatic signature.
         """
         guard_write("open compose windows")
         if reply_to_message_id is not None and forward_message_id is not None:
@@ -96,9 +122,12 @@ def register(reg: Registrar) -> None:
         if forward_message_id is not None:
             params["forwardMessageId"] = forward_message_id
         params["quoteOriginal"] = quote_original
+        await _require_signatures()
+        params["signatureMode"] = signature_mode
         result = await call("compose.open", params, timeout=120.0)
         return {
             "opened": True,
+            "signatureStatus": result.get("signatureStatus"),
             "sent": False,
             "tabId": result.get("tabId"),
             "windowId": result.get("windowId"),

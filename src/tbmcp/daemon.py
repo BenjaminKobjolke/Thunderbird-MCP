@@ -13,10 +13,11 @@ from typing import Any
 
 from websockets.asyncio.server import ServerConnection, serve
 
-from . import daemon_addon, daemon_control, daemon_lock, daemon_pairing, ipc
+from . import daemon_addon, daemon_control, daemon_lock, daemon_pairing, daemon_writes, ipc
 from .addon_session import AddonSession, ProgressCb
 from .errors import NotConnectedError
 from .handshake import HandshakeLog
+from .operations import Operations
 from .profile import ThunderbirdProfile
 
 log = logging.getLogger("tbmcp.daemon")
@@ -52,6 +53,11 @@ class Daemon:
         self._followed_at = 0.0
         self._addon_port: int | None = None
         self._control_port: int | None = None
+        self.event_epoch = ipc.new_token()
+        self._write_lock = asyncio.Lock()
+        self._operations: Operations | None = None
+        self._barrier_session: AddonSession | None = None
+        self._ever_connected = False
 
     # ------------------------------------------------------------------ add-on side
 
@@ -107,6 +113,38 @@ class Daemon:
             self, method, params, timeout=timeout, on_progress=on_progress
         )
 
+    def operations(self) -> Operations:
+        return daemon_writes.operations(self)
+
+    def _operation_path(self) -> Path:
+        return daemon_writes.operation_path(self)
+
+    def journal_health(self) -> dict[str, Any]:
+        return daemon_writes.journal_health(self)
+
+    def writes_active(self, *, include_lock: bool = True) -> bool:
+        return daemon_writes.writes_active(self, include_lock=include_lock)
+
+    async def _addon_call(
+        self, method: str, params: dict, *, timeout=30.0, on_progress=None
+    ) -> Any:
+        return await daemon_writes.addon_call(
+            self, method, params, timeout=timeout, on_progress=on_progress
+        )
+
+    async def _clear_settled_barrier(self) -> None:
+        await daemon_writes.clear_settled_barrier(self)
+
+    async def _guarded_call(
+        self, method: str, params: dict, *, timeout=180.0, on_progress=None
+    ) -> Any:
+        return await daemon_writes.guarded_call(
+            self, method, params, timeout=timeout, on_progress=on_progress
+        )
+
+    def _events_page(self, params: dict) -> dict:
+        return daemon_control.events_page(self, params)
+
     def _not_connected(self) -> NotConnectedError:
         return daemon_control.not_connected(self)
 
@@ -128,6 +166,7 @@ class Daemon:
             "thunderbird": self.session.describe() if self.session else None,
             "connected": self.session is not None,
             "handshake": self.handshakes.summary(),
+            "operationJournal": self.journal_health(),
             # Nothing the daemon logs reaches a terminal — it is spawned detached
             # with its streams on DEVNULL — so every reporter needs the path.
             "logFile": str(ipc.daemon_log_path()),
@@ -159,7 +198,12 @@ class Daemon:
             return
         while not self._stop.is_set():
             await asyncio.sleep(30.0)
-            if self._clients == 0 and (time.time() - self._last_client_at) > self.idle_timeout:
+            if (
+                self._clients == 0
+                and not self._inflight
+                and not self.writes_active()
+                and (time.time() - self._last_client_at) > self.idle_timeout
+            ):
                 log.info("no clients for %.0fs — shutting down", self.idle_timeout)
                 self._stop.set()
 
@@ -176,6 +220,12 @@ class Daemon:
             await asyncio.sleep(20.0)
             winner = self.superseded_by()
             if winner is not None:
+                if self.writes_active():
+                    log.error(
+                        "daemon %d attempted takeover while a write is unresolved; staying alive",
+                        winner,
+                    )
+                    continue
                 log.warning("daemon %d has taken over the advertisement — standing down", winner)
                 self._stop.set()
 

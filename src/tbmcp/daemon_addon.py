@@ -84,6 +84,11 @@ async def serve_addon(daemon: Daemon, ws: ServerConnection) -> None:
     daemon._session_ready.set()
     await ws.send(json.dumps({"t": "welcome", "protocol": ipc.PROTOCOL_VERSION, "server": "tbmcp"}))
     daemon.handshakes.resolve(ws, "welcomed", addon_version=session.addon_version)
+    if daemon._ever_connected:
+        daemon._record_event(
+            {"name": "bridge.reconnected", "data": {"resyncRequired": True, "lostCount": None}}
+        )
+    daemon._ever_connected = True
     log.info(
         "add-on connected: %s %s (experiment=%s)",
         session.app.get("name", "Thunderbird"),
@@ -100,6 +105,12 @@ async def serve_addon(daemon: Daemon, ws: ServerConnection) -> None:
         if daemon.session is session:
             daemon.session = None
             daemon._session_ready.clear()
+            daemon._record_event(
+                {
+                    "name": "bridge.disconnected",
+                    "data": {"resyncRequired": True, "lostCount": None},
+                }
+            )
         # A no-op for a session we superseded: that outcome is already final.
         daemon.handshakes.resolve(ws, "disconnected", close_code=ws.close_code)
 
